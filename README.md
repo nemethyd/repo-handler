@@ -1,4 +1,4 @@
-# Repo Handler Script (v2.4.35)
+# Repo Handler Script (v2.4.36)
 
 Author: Dániel Némethy (<nemethy@moderato.hu>)
 
@@ -59,7 +59,7 @@ Implemented convenience: `--write-default-config` writes a commented template `m
 9. Classifies each package as NEW / UPDATE / EXISTS per repository by comparing the presence and version of RPM files already stored locally.
 10. Copies RPMs from configured local source directories first (avoids redownloading already available artifacts).
 11. Batches remaining NEW and UPDATE downloads per repository using `dnf download`, with fallback to smaller batches and individual retries; tracks failed downloads.
-12. Prunes superseded versions only when an exact installed NEVRA is present in the same repository and passes an RPM integrity check; failed or skipped replacements leave previous versions intact. Then generates repository metadata (`createrepo_c --update`) at the repository base directory (not inside `getPackage`), including manual repositories when changed.
+12. Prunes superseded versions after verifying a replacement: normal repositories require an exact installed NEVRA; manual repositories retain the highest RPM epoch/version/release per name and architecture, regardless of installed state. Module artifacts and configured exact exceptions remain protected. Then generates repository metadata (`createrepo_c --update`) at the repository base directory (not inside `getPackage`), including manual repositories when changed.
 13. (Optional) Syncs the local repository tree to a shared path, skipping disabled repos.
 14. Produces: colored per‑package log lines, a per‑repository summary table, failed download report, unknown package report.
 
@@ -97,7 +97,7 @@ Manual repositories are listed in `MANUAL_REPOS` and are NOT downloaded from DNF
 - Local RPM reuse: scans `LOCAL_RPM_SOURCES` before downloading.
 - Batch + fallback download strategy with progress output and centralized threshold-based logging (log LEVEL "message" [debug_threshold]).
 - Shared repository metadata cache with age invalidation (`CACHE_MAX_AGE`).
-- Two-stage cleanup with hash-based lookups: remove uninstalled names/architectures before downloads, then prune superseded versions after verifying replacements; excludes manual repos and protects module artifacts.
+- Two-stage cleanup: remove uninstalled names/architectures from normal repositories, then prune superseded versions after verifying replacements in normal and manual repositories; protects module artifacts and configured exceptions.
 - Metadata generation via `createrepo_c` with optional parallel workers.
 - Modular metadata handling: preserves `modules.yaml` / `modules.yml` before repodata refresh, restores them afterwards, and can filter the repo to a selected DNF module stream via `MODULE_STREAMS` or automatic stream inference from the contained RPM set. Preservation and removal use the configured elevation path, so root-owned module files do not cause silent metadata-update failures when the script runs as a normal user. `build_repo_cache()` also harvests the freshly-synced upstream `modules.yaml` from DNF's own repo cache while it queries each repo, so `update_repository_metadata()` can refresh modular repodata with the same upstream sync instead of only ever carrying forward a stale preserved copy (v2.4.24).
 - Auto privilege detection (`ELEVATE_COMMANDS`=auto) – uses sudo only when needed.
@@ -149,6 +149,7 @@ You may also supply `MANUAL_REPOS` as a comma list via CLI (`--manual-repos ol9_
 | Limits | MAX_PACKAGES --max-packages | int | 0 | cfg/CLI | Cap total processed (0=∞) |
 | Limits | MAX_CHANGED_PACKAGES --max-changed-packages | int | -1 | cfg/CLI | Cap downloads (new+update) |
 | Behavior | CLEANUP_UNINSTALLED --cleanup-uninstalled | bool | 1 | cfg/CLI | Remove uninstalled packages and safely prune superseded versions |
+| Behavior | CLEANUP_KEEP_PACKAGES | array | empty | cfg | Preserve exact `repo\|name\|epoch\|version\|release\|arch` RPM identities during cleanup |
 | Behavior | SYNC_MODE --sync-mode | enum | local | cfg/CLI/env | Sync strategy: local copy or built-in remote rsync |
 | Behavior | REMOTE_SYNC_HOST --remote-sync-host | string | (empty) | cfg/CLI/env | Remote host in remote sync mode |
 | Behavior | REMOTE_SYNC_USER --remote-sync-user | string | (empty) | cfg/CLI/env | Remote SSH user in remote sync mode |
@@ -493,10 +494,17 @@ With `CLEANUP_UNINSTALLED=1` (the default), cleanup now runs in two stages:
   RPM header metadata, not filenames, identifies replacements, including noncanonical filenames.
   Digest checks run only for installed RPMs with superseded copies that need pruning.
 
+In manual repositories, uninstalled-name cleanup remains disabled; the second stage compares RPM
+epoch, version and release and removes older versions only when a newest same-name/architecture RPM
+passes an integrity check. Unreadable manual RPM metadata or a failed comparison aborts cleanup.
+Module artifacts remain protected in either kind of repository. `CLEANUP_KEEP_PACKAGES` can protect an
+exact repository-specific RPM identity in both stages, for example
+`CLEANUP_KEEP_PACKAGES=("custom_repo|example|0|1.0|1.el9|x86_64")`.
+
 Failed downloads, corrupt replacements, and missing replacements skipped by filters or package limits
-leave the previous RPMs intact. All exact installed versions (including install-only kernels) and
-module-artifact NEVRAs remain protected. Manual repositories and repository filters retain their existing
-cleanup exclusions. Dry runs do not remove anything or assume a planned download succeeded.
+leave previous RPMs intact. All exact installed versions in normal repositories (including install-only
+kernels), module-artifact NEVRAs and configured exceptions remain protected. Repository filters still
+apply. Dry runs do not remove anything or assume a planned download succeeded.
 `--no-cleanup-uninstalled` disables both stages. `--full-rebuild` remains an explicit destructive rebuild.
 Failed or malformed installed-package queries abort cleanup rather than risk deleting needed RPMs.
 
@@ -699,6 +707,14 @@ These are additional repositories (e.g., `ol9_edge`) that:
 - Allow for manual package deployment and custom repository management  
 - Enable air-gapped environments to maintain custom package collections
 - Can be manually populated with RPMs outside the script's automatic processing
+
+An edge repository can be reserved for packages unavailable from standard
+upstream or vendor repositories, or deliberately customized builds.
+An upstream package with the same name and architecture is a candidate for
+review, not proof that a customized edge build is equivalent. When the edge
+package is newer, retain it until upstream catches up. This is a
+repository-content policy; the script does not automatically classify or
+remove cross-repository duplicates.
 
 **Key concepts:**
 
@@ -1120,7 +1136,7 @@ The script implements a sophisticated workflow that efficiently manages local pa
 
 3. **Processing Packages**: Processes packages in optimized batches using adaptive performance tuning. Local packages are handled differently from remote packages to account for manual deployment scenarios.
 
-4. **Cleaning Up**: Removes uninstalled names/architectures before downloads; prunes superseded versions only after an exact installed replacement passes integrity checks in the same repository. Required module artifacts remain protected.
+4. **Cleaning Up**: Removes uninstalled names/architectures from normal repositories before downloads; prunes superseded versions after checking an installed replacement in normal repositories or the newest replacement in manual repositories. Module artifacts and configured exceptions remain protected.
 
 5. **Dual-Tier Metadata Updates**:
    - **Regular Repositories**: Updates metadata only when packages are processed during the current run

@@ -33,7 +33,11 @@ rpm() {
         if grep -q '^CORRUPT$' "$3"; then return 1; fi
         return 0
     fi
-    [[ "$1" == --eval ]] && return 1
+    if [[ "$1" == --eval ]]; then
+        [[ "${MOCK_REAL_COMPARE:-0}" == 1 ]] || return 1
+        command rpm "$@"
+        return
+    fi
     [[ "$1" == -qp ]] || return 1
     shift
     while [[ $# -gt 0 ]]; do
@@ -69,6 +73,7 @@ setup_case() {
     stats_update_count[testrepo]=0
     stats_exists_count[testrepo]=0
     MANUAL_REPOS=()
+    CLEANUP_KEEP_PACKAGES=()
     REPOS=''
     EXCLUDE_REPOS=''
     DRY_RUN=0
@@ -79,6 +84,7 @@ setup_case() {
     MOCK_BATCH_MODE=normal
     MOCK_DOWNLOAD_FAILURE=0
     MOCK_DNF_QUERY_FAILURE=0
+    MOCK_REAL_COMPARE=0
     MAX_CHANGED_PACKAGES=-1
     NAME_FILTER=''
     LOCAL_RPM_SOURCES=()
@@ -282,7 +288,90 @@ test_scopes_and_dry_run() (
     assert_present "$OLD_RPM"
     REPOS=''
     MANUAL_REPOS=(testrepo)
+    cleanup_packages
+    assert_present "$OLD_RPM"
+)
+
+test_manual_newest_and_retention() (
+    setup_case manual-newest
+    MANUAL_REPOS=(testrepo)
+    MOCK_REAL_COMPARE=1
+    INSTALLED='unrelated|0|1|1|x86_64'
+    printf '%s\n' 'demo|1|1.0|2|x86_64' > "$NEW_RPM"
+    printf '%s\n' 'demo|0|9.0|1|x86_64' > "$PACKAGES/epoch-old.rpm"
+    printf '%s\n' 'demo|1|1.0|1|x86_64' > "$PACKAGES/release-old.rpm"
+    printf '%s\n' 'demo|0|3.0|1|i686' > "$PACKAGES/other-arch.rpm"
+    printf '%s\n' 'single|0|1.0|1|noarch' > "$PACKAGES/single.rpm"
+    CLEANUP_KEEP_PACKAGES=('testrepo|demo|1|1.0|1|x86_64')
+    cleanup_packages
+    assert_present "$OLD_RPM"
+    DRY_RUN=1
     cleanup_packages obsolete
+    assert_present "$OLD_RPM"
+    [[ -z "${CHANGED_REPOS[testrepo]:-}" ]]
+    DRY_RUN=0
+    cleanup_packages obsolete
+    assert_absent "$OLD_RPM"
+    assert_absent "$PACKAGES/epoch-old.rpm"
+    assert_present "$PACKAGES/release-old.rpm"
+    assert_present "$NEW_RPM"
+    assert_present "$PACKAGES/other-arch.rpm"
+    assert_present "$PACKAGES/single.rpm"
+    [[ "${CHANGED_REPOS[testrepo]:-0}" == 1 ]]
+)
+
+test_manual_corrupt_and_module_protection() (
+    setup_case manual-protection
+    MANUAL_REPOS=(testrepo)
+    MOCK_REAL_COMPARE=1
+    printf '%s\nCORRUPT\n' "$INSTALLED" > "$NEW_RPM"
+    cleanup_packages obsolete
+    assert_present "$OLD_RPM"
+    printf '%s\n' "$INSTALLED" > "$NEW_RPM"
+    cat > "$LOCAL_REPO_PATH/testrepo/modules.yaml" <<'YAML'
+document: modulemd
+version: 2
+data:
+  name: demo
+  stream: "2"
+  artifacts:
+    rpms:
+    - demo-0:1.0-1.x86_64
+YAML
+    cleanup_packages obsolete
+    assert_present "$OLD_RPM"
+    assert_present "$NEW_RPM"
+)
+
+test_manual_unreadable_metadata() (
+    setup_case manual-unreadable
+    MANUAL_REPOS=(testrepo)
+    MOCK_REAL_COMPARE=1
+    printf '%s\n' "$INSTALLED" > "$NEW_RPM"
+    printf '%s\n' UNREADABLE > "$PACKAGES/unknown.rpm"
+    if cleanup_uninstalled_packages obsolete > "$TEMP_DIR/cleanup.out"; then
+        echo 'FAIL: manual cleanup accepted unreadable RPM metadata' >&2
+        exit 1
+    fi
+    assert_present "$OLD_RPM"
+    assert_present "$NEW_RPM"
+)
+
+test_explicit_retention() (
+    setup_case explicit-retention
+    CLEANUP_KEEP_PACKAGES=('testrepo|demo|0|1.0|1|x86_64')
+    INSTALLED='unrelated|0|2.0|1|x86_64'
+    cleanup_packages
+    assert_present "$OLD_RPM"
+    INSTALLED='demo|0|2.0|1|x86_64'
+    printf '%s\n' "$INSTALLED" > "$NEW_RPM"
+    cleanup_packages obsolete
+    assert_present "$OLD_RPM"
+    CLEANUP_KEEP_PACKAGES=('invalid')
+    if cleanup_uninstalled_packages obsolete > "$TEMP_DIR/cleanup.out"; then
+        echo 'FAIL: cleanup accepted an invalid retention entry' >&2
+        exit 1
+    fi
     assert_present "$OLD_RPM"
 )
 
@@ -333,6 +422,10 @@ test_metadata_mapping fail
 test_metadata_mapping partial
 test_arch_epoch_and_installonly
 test_scopes_and_dry_run
+test_manual_newest_and_retention
+test_manual_corrupt_and_module_protection
+test_manual_unreadable_metadata
+test_explicit_retention
 test_query_failure
 test_os_major_cleanup
-echo 'PASS: upgrade cleanup regression tests (15 scenarios)'
+echo 'PASS: upgrade cleanup regression tests (19 scenarios)'

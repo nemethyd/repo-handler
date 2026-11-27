@@ -16,7 +16,7 @@
 
 # Script version
 
-VERSION="2.4.35"
+VERSION="2.4.36"
 # Bash version guard (requires >= 4 for associative arrays used extensively)
 if [[ -z "${MYREPO_BASH_VERSION_CHECKED:-}" ]]; then
     MYREPO_BASH_VERSION_CHECKED=1
@@ -32,6 +32,7 @@ SHARED_REPO_PATH="/mnt/hgfs/ForVMware/ol9_repos"
 MANUAL_REPOS=("ol9_edge"
     "ol9_oracle_instantclient")  # Array for manually managed repositories (not downloadable via DNF)
 LOCAL_RPM_SOURCES=()  # Array for local RPM source directories
+CLEANUP_KEEP_PACKAGES=()  # Exact repo|name|epoch|version|release|arch exceptions
 DEBUG_LEVEL=${DEBUG_LEVEL:-1}
 PLAIN_MODE=${PLAIN_MODE:-0}  # 1 = disable emojis & colors in log output (plain tokens)
 # Early pre-scan of arguments for plain mode so even initial configuration logs honor it
@@ -564,6 +565,23 @@ function version_is_newer() {
     else
         log "D" "Simple comparison: $version1 <= $version2 (release)" $DEBUG_LVL_VERBOSE; return 1
     fi
+}
+
+function compare_package_evr() {
+    local epoch1="$1" version1="$2" release1="$3"
+    local epoch2="$4" version2="$5" release2="$6" comparison
+    if [[ ! "$epoch1" =~ ^[0-9]+$ || ! "$epoch2" =~ ^[0-9]+$ ||
+          ! "$version1" =~ ^[[:alnum:]._+~^]+$ || ! "$version2" =~ ^[[:alnum:]._+~^]+$ ||
+          ! "$release1" =~ ^[[:alnum:]._+~^]+$ || ! "$release2" =~ ^[[:alnum:]._+~^]+$ ]]; then
+        log "E" "Invalid package metadata for RPM version comparison"
+        return 1
+    fi
+    if ! comparison=$(rpm --eval "%{lua: local a=tonumber('$epoch1'); local b=tonumber('$epoch2'); local c=0; if a~=b then if a>b then c=1 else c=-1 end else c=rpm.vercmp('$version1','$version2'); if c==0 then c=rpm.vercmp('$release1','$release2') end end; print(c)}") ||
+       [[ ! "$comparison" =~ ^(-1|0|1)$ ]]; then
+        log "E" "Could not compare RPM package versions"
+        return 1
+    fi
+    printf '%s\n' "$comparison"
 }
 
 # Guard helper: clamp possibly decremented counters to zero (defensive)
@@ -1706,7 +1724,6 @@ function cleanup_uninstalled_packages() {
                 continue
             fi
             
-            # Skip manual repositories (like original script)
             local is_manual=false
             for manual_repo in "${MANUAL_REPOS[@]}"; do
                 if [[ "$repo_name" == "$manual_repo" ]]; then
@@ -1715,8 +1732,8 @@ function cleanup_uninstalled_packages() {
                 fi
             done
             
-            if [[ $is_manual == true ]]; then
-                log "I" "$(align_repo_name "$repo_name"): Skipping cleanup for manual repository" 1
+            if [[ $is_manual == true && "$cleanup_phase" == uninstalled ]]; then
+                log "I" "$(align_repo_name "$repo_name"): Skipping uninstalled cleanup for manual repository" 1
                 continue
             fi
             
@@ -1763,8 +1780,19 @@ function cleanup_uninstalled_packages() {
             # PERFORMANCE OPTIMIZATION: Batch process RPM metadata extraction
             local rpm_files_array=()
             local -A rpm_metadata_by_path=()
-            local -A verified_replacements=()
-            local -A replacement_candidates=()
+            local -A verified_replacements=() replacement_candidates=()
+            local -A newest_manual_metadata=() older_manual_paths=() protected_packages=()
+            local keep_package keep_repo keep_name keep_epoch keep_version keep_release keep_arch keep_extra
+            for keep_package in "${CLEANUP_KEEP_PACKAGES[@]}"; do
+                IFS='|' read -r keep_repo keep_name keep_epoch keep_version keep_release keep_arch keep_extra <<< "$keep_package"
+                if [[ -z "$keep_repo" || -z "$keep_name" || ! "$keep_epoch" =~ ^[0-9]+$ ||
+                      -z "$keep_version" || -z "$keep_release" || -z "$keep_arch" || -n "$keep_extra" ]]; then
+                    log "E" "Invalid cleanup retention entry: $keep_package"
+                    rm -f "$installed_packages_file"
+                    return 1
+                fi
+                protected_packages["$keep_package"]=1
+            done
             
             # Build array of RPM files
             while IFS= read -r rpm_file; do
@@ -1852,9 +1880,70 @@ function cleanup_uninstalled_packages() {
                 fi
             done
             
+            if [[ "$cleanup_phase" == obsolete && $is_manual == true ]]; then
+                local name_arch comparison best_meta best_epoch best_version best_release
+                for rpm_file in "${rpm_files_array[@]}"; do
+                    local rpm_metadata="${rpm_metadata_by_path["$rpm_file"]:-}"
+                    if [[ -z "$rpm_metadata" ]]; then
+                        log "E" "Cannot safely select newest manual RPMs; unreadable metadata: $rpm_file"
+                        rm -f "$installed_packages_file"
+                        return 1
+                    fi
+                    IFS='|' read -r pkg_name epoch version release arch <<< "$rpm_metadata"
+                    if [[ -z "$pkg_name" || -z "$arch" ]]; then
+                        log "E" "Invalid manual RPM metadata: $rpm_file"
+                        rm -f "$installed_packages_file"
+                        return 1
+                    fi
+                    name_arch="${pkg_name}|${arch}"
+                    best_meta="${newest_manual_metadata["$name_arch"]:-}"
+                    if [[ -z "$best_meta" ]]; then
+                        if ! compare_package_evr "$epoch" "$version" "$release" "$epoch" "$version" "$release" >/dev/null; then
+                            rm -f "$installed_packages_file"
+                            return 1
+                        fi
+                        newest_manual_metadata["$name_arch"]="$rpm_metadata"
+                    else
+                        IFS='|' read -r _ best_epoch best_version best_release _ <<< "$best_meta"
+                        if ! comparison=$(compare_package_evr "$epoch" "$version" "$release" "$best_epoch" "$best_version" "$best_release"); then
+                            rm -f "$installed_packages_file"
+                            return 1
+                        fi
+                        [[ "$comparison" != 1 ]] || newest_manual_metadata["$name_arch"]="$rpm_metadata"
+                    fi
+                done
+                for rpm_file in "${rpm_files_array[@]}"; do
+                    rpm_metadata="${rpm_metadata_by_path["$rpm_file"]}"
+                    IFS='|' read -r pkg_name epoch version release arch <<< "$rpm_metadata"
+                    name_arch="${pkg_name}|${arch}"
+                    IFS='|' read -r _ best_epoch best_version best_release _ <<< "${newest_manual_metadata["$name_arch"]}"
+                    if ! comparison=$(compare_package_evr "$epoch" "$version" "$release" "$best_epoch" "$best_version" "$best_release"); then
+                        rm -f "$installed_packages_file"
+                        return 1
+                    fi
+                    if [[ "$comparison" == -1 ]]; then
+                        older_manual_paths["$rpm_file"]=1
+                        replacement_candidates["$name_arch"]=1
+                    fi
+                done
+                for rpm_file in "${rpm_files_array[@]}"; do
+                    rpm_metadata="${rpm_metadata_by_path["$rpm_file"]}"
+                    IFS='|' read -r pkg_name epoch version release arch <<< "$rpm_metadata"
+                    name_arch="${pkg_name}|${arch}"
+                    [[ -n "${replacement_candidates["$name_arch"]:-}" &&
+                       "$rpm_metadata" == "${newest_manual_metadata["$name_arch"]}" &&
+                       -z "${verified_replacements["$name_arch"]:-}" ]] || continue
+                    if rpm -K --nosignature "$rpm_file" >/dev/null 2>&1; then
+                        verified_replacements["$name_arch"]=1
+                    else
+                        log "W" "RPM integrity check failed; retaining previous versions of $pkg_name.$arch: $rpm_file"
+                    fi
+                done
+            fi
+
             # Only a complete, exact installed RPM in this repository may replace
             # older versions. Check after all batches, independent of file order.
-            if [[ "$cleanup_phase" == obsolete ]]; then
+            if [[ "$cleanup_phase" == obsolete && $is_manual == false ]]; then
                 for rpm_file in "${rpm_files_array[@]}"; do
                     local rpm_metadata="${rpm_metadata_by_path["$rpm_file"]:-}"
                     [[ -n "$rpm_metadata" ]] || continue
@@ -1884,12 +1973,16 @@ function cleanup_uninstalled_packages() {
                 IFS='|' read -r pkg_name epoch version release arch <<< "$rpm_metadata"
                 [[ "$epoch" == "(none)" || -z "$epoch" ]] && epoch=0
                 if [[ -n "${protected_module_nevras["${pkg_name}-${epoch}:${version}-${release}.${arch}"]:-}" ||
-                      -n "${installed_nevras["$rpm_metadata"]:-}" ]]; then
+                      -n "${protected_packages["${repo_name}|${rpm_metadata}"]:-}" ||
+                      ( $is_manual == false && -n "${installed_nevras["$rpm_metadata"]:-}" ) ]]; then
                     continue
                 fi
                 local name_arch="${pkg_name}|${arch}"
                 if [[ "$cleanup_phase" == uninstalled ]]; then
                     [[ -n "${installed_name_arch["$name_arch"]:-}" ]] && continue
+                elif [[ $is_manual == true ]]; then
+                    [[ -n "${older_manual_paths["$rpm_file"]:-}" &&
+                       -n "${verified_replacements["$name_arch"]:-}" ]] || continue
                 else
                     [[ -n "${installed_name_arch["$name_arch"]:-}" &&
                        -n "${verified_replacements["$name_arch"]:-}" ]] || continue
@@ -2615,8 +2708,7 @@ function select_target_major_package() {
             fi
             comparison=1
             if [[ -n "$best" ]]; then
-                if ! comparison=$(rpm --eval "%{lua: local a=tonumber('$candidate_epoch'); local b=tonumber('$best_epoch'); local c=0; if a~=b then if a>b then c=1 else c=-1 end else c=rpm.vercmp('$candidate_version','$best_version'); if c==0 then c=rpm.vercmp('$candidate_release','$best_release') end end; print(c)}") ||
-                   [[ ! "$comparison" =~ ^(-1|0|1)$ ]]; then
+                if ! comparison=$(compare_package_evr "$candidate_epoch" "$candidate_version" "$candidate_release" "$best_epoch" "$best_version" "$best_release"); then
                     log "E" "Could not compare target package versions for $name"
                     return 1
                 fi
@@ -3487,6 +3579,8 @@ function write_default_config_file() {
 # DRY_RUN=0
 # Cleanup uninstalled packages before downloads; prune superseded copies after replacement verification
 # CLEANUP_UNINSTALLED=1
+# Exact repo|name|epoch|version|release|arch RPMs to retain during cleanup
+# CLEANUP_KEEP_PACKAGES=("ol9_example|example|0|1.0|1.el9|x86_64")
 # USE_PARALLEL_COMPRESSION=1
 # NO_SYNC=0
 # NO_METADATA_UPDATE=0
