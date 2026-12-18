@@ -1,4 +1,4 @@
-# Repo Handler Script (v2.4.37)
+# Repo Handler Script (v2.4.38)
 
 Author: Dániel Némethy (<nemethy@moderato.hu>)
 

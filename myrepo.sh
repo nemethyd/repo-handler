@@ -16,7 +16,7 @@
 
 # Script version
 
-VERSION="2.4.37"
+VERSION="2.4.38"
 # Bash version guard (requires >= 4 for associative arrays used extensively)
 if [[ -z "${MYREPO_BASH_VERSION_CHECKED:-}" ]]; then
     MYREPO_BASH_VERSION_CHECKED=1
@@ -3059,7 +3059,8 @@ function get_package_status() {
         fi
         eligible_rpms["$candidate"]=1
         existing_files+="${candidate}"$'\n'
-    done < <(find "$repo_path" -maxdepth 1 -type f -name "$base_version_glob" 2>/dev/null)
+    done < <(find "$repo_path" -maxdepth 1 -type f \
+        \( -name "$base_version_glob" -o -name "${package_name}-${package_version}-*.${package_arch}.rpm" \) 2>/dev/null)
 
     # Check for exact match first (EXISTS)
     if [[ -n "${eligible_rpms["$repo_path/$exact_filename"]:-}" ]]; then

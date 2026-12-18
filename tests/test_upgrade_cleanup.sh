@@ -176,6 +176,12 @@ test_noncanonical_epoch() (
     [[ "$(get_package_status vendor 1.0 1 x86_64 "$PACKAGES" 2)" == EXISTS ]]
 )
 
+test_status_alphabetic_version() (
+    setup_case alphabetic-version
+    printf '%s\n' 'lshw|0|B.02.20|4.el9|x86_64' > "$PACKAGES/lshw-B.02.20-4.el9.x86_64.rpm"
+    [[ "$(get_package_status lshw B.02.20 4.el9 x86_64 "$PACKAGES" 0)" == EXISTS ]]
+)
+
 test_failed_download() (
     setup_case failed-download
     cleanup_packages
@@ -468,6 +474,7 @@ test_upgrade
 test_status_respects_epoch
 test_status_rejects_epoch_filename_collision
 test_noncanonical_epoch
+test_status_alphabetic_version
 test_failed_download
 test_no_replacement
 test_local_source
@@ -488,4 +495,4 @@ test_manual_unreadable_metadata
 test_explicit_retention
 test_query_failure
 test_os_major_cleanup
-echo 'PASS: upgrade cleanup regression tests (24 scenarios)'
+echo 'PASS: upgrade cleanup regression tests (25 scenarios)'
