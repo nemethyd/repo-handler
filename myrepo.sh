@@ -16,7 +16,7 @@
 
 # Script version
 
-VERSION="2.4.36"
+VERSION="2.4.37"
 # Bash version guard (requires >= 4 for associative arrays used extensively)
 if [[ -z "${MYREPO_BASH_VERSION_CHECKED:-}" ]]; then
     MYREPO_BASH_VERSION_CHECKED=1
@@ -308,6 +308,7 @@ declare -A repo_package_lookup  # key: package signature name|epoch|version|rele
 # Third-party repos may publish upstream artifact names, so filename matching alone
 # would classify these as NEW on every run and re-download them endlessly.
 declare -A NONCANONICAL_RPM_VERSION  # key: repo_path|name|arch -> version-release
+declare -A NONCANONICAL_RPM_EPOCH    # key: repo_path|name|arch -> epoch
 declare -A NONCANONICAL_RPM_SCANNED  # key: repo_path -> 1 once indexed
 
 # Module metadata (modules.yaml) harvested from DNF's own repo cache while
@@ -631,7 +632,7 @@ function batch_download_packages() {
                 fi
             fi
         fi
-        local package_spec="${package_name}-${package_version}-${package_release}.${package_arch}"
+        local package_spec="${package_name}-${epoch}:${package_version}-${package_release}.${package_arch}"
         repo_packages["$repo_path|$repo_name"]+="$package_spec "
     done
     local total_packages_to_download=0
@@ -1394,7 +1395,11 @@ function classify_and_queue_packages() {
         local repo_path; repo_path=$(get_repo_path "$repo_name")
         if [[ -z "$repo_path" || "$repo_path" == "$LOCAL_REPO_PATH/getPackage" ]]; then
             log "W" "Invalid repository path for $package_name: '$repo_path' - skipping" 1; continue; fi
-        local status; status=$(get_package_status "$package_name" "$package_version" "$package_release" "$package_arch" "$repo_path")
+        local status
+        if ! status=$(get_package_status "$package_name" "$package_version" "$package_release" "$package_arch" "$repo_path" "$epoch"); then
+            log "E" "Cannot safely classify $package_name.$package_arch"
+            return 1
+        fi
         case "$status" in
             EXISTS)
                 ((_exists_count_ref++)); [[ -n "$repo_name" && "$repo_name" != "getPackage" ]] && ((stats_exists_count["$repo_name"]++))
@@ -1410,7 +1415,7 @@ function classify_and_queue_packages() {
                 ((_update_count_ref++)); ((_changed_packages_found_ref++)); [[ -n "$repo_name" && "$repo_name" != "getPackage" ]] && ((stats_update_count["$repo_name"]++))
                 progress_safe_echo "\e[36m$(align_repo_name "$repo_name"): [U] $package_name-$package_version-$package_release.$package_arch\e[0m"; CHANGED_REPOS["$repo_name"]=1
                 if [[ $DRY_RUN -eq 0 ]]; then
-                    local rpm_path; rpm_path=$(locate_local_rpm "$package_name" "$package_version" "$package_release" "$package_arch")
+                    local rpm_path; rpm_path=$(locate_local_rpm "$package_name" "$package_version" "$package_release" "$package_arch" "$epoch")
                     if [[ -n "$rpm_path" && -f "$rpm_path" ]]; then
                         log "I" "   📋 Using local RPM for update: $(basename "$rpm_path")" 1; log "D" "   Source: $rpm_path" $DEBUG_LVL_DETAIL
                         local target_file="${repo_path}/${package_name}-${package_version}-${package_release}.${package_arch}.rpm"
@@ -1446,7 +1451,7 @@ function classify_and_queue_packages() {
                 ((_new_count_ref++)); ((_changed_packages_found_ref++)); [[ -n "$repo_name" && "$repo_name" != "getPackage" ]] && ((stats_new_count["$repo_name"]++))
                 progress_safe_echo "\e[33m$(align_repo_name "$repo_name"): [N] $package_name-$package_version-$package_release.$package_arch\e[0m"; CHANGED_REPOS["$repo_name"]=1
                 if [[ $DRY_RUN -eq 0 ]]; then
-                    local rpm_path; rpm_path=$(locate_local_rpm "$package_name" "$package_version" "$package_release" "$package_arch")
+                    local rpm_path; rpm_path=$(locate_local_rpm "$package_name" "$package_version" "$package_release" "$package_arch" "$epoch")
                     if [[ -n "$rpm_path" && -f "$rpm_path" ]]; then
                         log "I" "   📋 Using local RPM: $(basename "$rpm_path")" 1; log "D" "   Source: $rpm_path" $DEBUG_LVL_DETAIL
                         if [[ $ELEVATE_COMMANDS -eq 1 ]]; then
@@ -2976,15 +2981,17 @@ function index_noncanonical_rpms() {
     NONCANONICAL_RPM_SCANNED["$repo_path"]=1
     [[ -d "$repo_path" ]] || return 0
 
-    local rpm_file basename_file meta n v r a indexed=0
+    local rpm_file basename_file meta n e v r a indexed=0
     while IFS= read -r rpm_file; do
         basename_file=$(basename "$rpm_file")
         [[ "$basename_file" =~ \.(x86_64|noarch|i686|i386|aarch64|ppc64le|s390x|src)\.rpm$ ]] && continue
-        meta=$(rpm -qp --nosignature --nodigest --queryformat '%{NAME}|%{VERSION}|%{RELEASE}|%{ARCH}' "$rpm_file" 2>/dev/null) || continue
+        meta=$(rpm -qp --nosignature --nodigest --queryformat '%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}' "$rpm_file" 2>/dev/null) || continue
         [[ -n "$meta" ]] || continue
-        IFS='|' read -r n v r a <<< "$meta"
-        [[ -n "$n" && -n "$v" && -n "$a" ]] || continue
+        IFS='|' read -r n e v r a <<< "$meta"
+        [[ "$e" == "(none)" || -z "$e" ]] && e=0
+        [[ -n "$n" && -n "$v" && -n "$a" && "$e" =~ ^[0-9]+$ ]] || continue
         NONCANONICAL_RPM_VERSION["${repo_path}|${n}|${a}"]="${v}-${r}"
+        NONCANONICAL_RPM_EPOCH["${repo_path}|${n}|${a}"]="$e"
         ((indexed++))
         log "D" "Indexed non-NEVRA RPM: $basename_file -> ${n}-${v}-${r}.${a}" 3
     done < <(find "$repo_path" -maxdepth 1 -type f -name "*.rpm" 2>/dev/null)
@@ -3000,6 +3007,11 @@ function get_package_status() {
     local package_release="$3"
     local package_arch="$4"
     local repo_path="$5"
+    local requested_epoch="${6:-0}"
+    [[ "$requested_epoch" =~ ^[0-9]+$ ]] || {
+        log "E" "Invalid requested epoch for $package_name: $requested_epoch" >&2
+        return 1
+    }
     
     # Build expected filename patterns
     local exact_filename="${package_name}-${package_version}-${package_release}.${package_arch}.rpm"
@@ -3016,8 +3028,41 @@ function get_package_status() {
         return 0
     fi
     
+    local existing_files="" candidate metadata stored_name stored_epoch stored_version stored_release stored_arch
+    local has_older_epoch=0
+    local -A eligible_rpms=()
+    while IFS= read -r candidate; do
+        [[ -n "$candidate" ]] || continue
+        if ! metadata=$(rpm -qp --nosignature --nodigest --queryformat \
+                '%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}\n' "$candidate"); then
+            log "E" "Cannot read RPM metadata: $candidate" >&2
+            return 1
+        fi
+        IFS='|' read -r stored_name stored_epoch stored_version stored_release stored_arch <<< "$metadata"
+        [[ "$stored_epoch" == "(none)" || -z "$stored_epoch" ]] && stored_epoch=0
+        if [[ "$stored_name" != "$package_name" || "$stored_arch" != "$package_arch" ||
+              -z "$stored_version" || -z "$stored_release" ||
+              ! "$stored_epoch" =~ ^[0-9]+$ ]]; then
+            log "E" "Unexpected RPM metadata: $candidate" >&2
+            return 1
+        fi
+        if (( 10#$stored_epoch > 10#$requested_epoch )); then
+            echo "EXISTS"
+            return 0
+        elif (( 10#$stored_epoch < 10#$requested_epoch )); then
+            if [[ "$candidate" == "$repo_path/$exact_filename" ]]; then
+                log "E" "RPM filename collision with older epoch: $candidate" >&2
+                return 1
+            fi
+            has_older_epoch=1
+            continue
+        fi
+        eligible_rpms["$candidate"]=1
+        existing_files+="${candidate}"$'\n'
+    done < <(find "$repo_path" -maxdepth 1 -type f -name "$base_version_glob" 2>/dev/null)
+
     # Check for exact match first (EXISTS)
-    if [[ -f "$repo_path/$exact_filename" ]]; then
+    if [[ -n "${eligible_rpms["$repo_path/$exact_filename"]:-}" ]]; then
     log "D" "Found exact match: $exact_filename -> EXISTS" 3
         echo "EXISTS"
         return 0
@@ -3027,7 +3072,7 @@ function get_package_status() {
     if [[ "$package_release" =~ ^(.*)\.rhel9$ ]]; then
         local alt_release="${BASH_REMATCH[1]}.el9"
         local alt_filename="${package_name}-${package_version}-${alt_release}.${package_arch}.rpm"
-        if [[ -f "$repo_path/$alt_filename" ]]; then
+        if [[ -n "${eligible_rpms["$repo_path/$alt_filename"]:-}" ]]; then
             log "D" "Found alt match: $alt_filename -> EXISTS" 3
             echo "EXISTS"
             return 0
@@ -3040,7 +3085,7 @@ function get_package_status() {
         local suffix="${BASH_REMATCH[3]}"
         local normalized_release="${base_version}.${suffix}"
         local normalized_filename="${package_name}-${package_version}-${normalized_release}.${package_arch}.rpm"
-        if [[ -f "$repo_path/$normalized_filename" ]]; then
+        if [[ -n "${eligible_rpms["$repo_path/$normalized_filename"]:-}" ]]; then
             log "D" "Found normalized match: $normalized_filename (${package_release} -> ${normalized_release}) -> EXISTS" 3
             echo "EXISTS"
             return 0
@@ -3049,9 +3094,6 @@ function get_package_status() {
     
     # Check for same base package name/arch but potentially different version (UPDATE needed)
     # Restrict to files whose next token after package name starts with a digit to avoid subpackages
-    local existing_files
-    existing_files=$(find "$repo_path" -maxdepth 1 -type f -name "$base_version_glob" 2>/dev/null)
-    
     if [[ -n "$existing_files" ]]; then
         # Double-check for exact match in the found files (handles edge cases)
         while IFS= read -r existing_file; do
@@ -3118,7 +3160,15 @@ function get_package_status() {
     local noncanonical_key="${repo_path}|${package_name}|${package_arch}"
     if [[ -n ${NONCANONICAL_RPM_VERSION["$noncanonical_key"]+x} ]]; then
         local stored_vr="${NONCANONICAL_RPM_VERSION["$noncanonical_key"]}"
+        local noncanonical_epoch="${NONCANONICAL_RPM_EPOCH["$noncanonical_key"]}"
         local requested_vr="${package_version}-${package_release}"
+        if (( 10#$noncanonical_epoch > 10#$requested_epoch )); then
+            echo "EXISTS"
+            return 0
+        elif (( 10#$noncanonical_epoch < 10#$requested_epoch )); then
+            echo "UPDATE"
+            return 0
+        fi
         if [[ "$stored_vr" == "$requested_vr" ]]; then
             log "D" "Non-NEVRA file matches $package_name-$requested_vr -> EXISTS" 3
             echo "EXISTS"
@@ -3144,6 +3194,11 @@ function get_package_status() {
         fi
     fi
     
+    if [[ $has_older_epoch -eq 1 ]]; then
+        echo "UPDATE"
+        return 0
+    fi
+
     # No existing package found - this is NEW
     log "D" "No existing package found for $package_name -> NEW" 3
     echo "NEW"
@@ -3238,6 +3293,7 @@ function locate_local_rpm() {
     local package_version="$2"
     local package_release="$3"
     local package_arch="$4"
+    local requested_epoch="${5:-0}"
     
     local target_filename="${package_name}-${package_version}-${package_release}.${package_arch}.rpm"
     
@@ -3249,14 +3305,24 @@ function locate_local_rpm() {
             log "D" "   Checking: $search_path" 3
             
             # Search recursively to find RPMs in subdirectories (like x86_64/, noarch/, etc.)
-            local rpm_path
-            rpm_path=$(find "$search_path" -type f -name "$target_filename" 2>/dev/null | head -n 1)
-            
-            if [[ -n "$rpm_path" && -f "$rpm_path" ]]; then
-                log "D" "Found local RPM: $rpm_path" 2
-                echo "$rpm_path"
-                return 0
-            fi
+            local rpm_path metadata source_name source_epoch source_version source_release source_arch
+            while IFS= read -r rpm_path; do
+                if ! metadata=$(rpm -qp --nosignature --nodigest --queryformat \
+                        '%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}\n' "$rpm_path"); then
+                    log "W" "Cannot read local RPM metadata: $rpm_path" >&2
+                    continue
+                fi
+                IFS='|' read -r source_name source_epoch source_version source_release source_arch <<< "$metadata"
+                [[ "$source_epoch" == "(none)" ]] && source_epoch=0
+                if [[ "$source_name" == "$package_name" && "$source_epoch" == "$requested_epoch" &&
+                      "$source_version" == "$package_version" && "$source_release" == "$package_release" &&
+                      "$source_arch" == "$package_arch" ]]; then
+                    log "D" "Found local RPM: $rpm_path" 2
+                    echo "$rpm_path"
+                    return 0
+                fi
+                log "W" "Local RPM identity differs from requested package: $rpm_path" >&2
+            done < <(find "$search_path" -type f -name "$target_filename" 2>/dev/null)
         else
             log "D" "   Source directory not found: $search_path" 3
         fi
@@ -3759,7 +3825,7 @@ function process_packages() {
     local start_time
     start_time=$(date +%s)
     
-    classify_and_queue_packages "$filtered_packages" new_packages update_packages processed_packages new_count update_count exists_count changed_packages_found "$total_packages"
+    classify_and_queue_packages "$filtered_packages" new_packages update_packages processed_packages new_count update_count exists_count changed_packages_found "$total_packages" || return 1
     # Reference variables to ensure ShellCheck recognizes usage post-function
     log "D" "Debug: processed=$processed_packages new=$new_count update=$update_count exists=$exists_count changed=$changed_packages_found" 3
     

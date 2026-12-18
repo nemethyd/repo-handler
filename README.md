@@ -1,4 +1,4 @@
-# Repo Handler Script (v2.4.36)
+# Repo Handler Script (v2.4.37)
 
 Author: Dániel Némethy (<nemethy@moderato.hu>)
 
@@ -56,7 +56,7 @@ Implemented convenience: `--write-default-config` writes a commented template `m
 6. Queries all installed packages with repository info using `dnf repoquery`.
 7. Filters, normalizes and deduplicates the package list (skips invalid repos, collapses duplicates, optional name regex filter).
 8. Determines the source repository for each package (resolving `@System` packages using cached metadata, fallback heuristics and manual repo scan).
-9. Classifies each package as NEW / UPDATE / EXISTS per repository by comparing the presence and version of RPM files already stored locally.
+9. Classifies each package as NEW / UPDATE / EXISTS per repository using the stored RPM epoch and existing version/release compatibility rules. A same-filename older-epoch collision stops the build rather than overwriting the retained RPM.
 10. Copies RPMs from configured local source directories first (avoids redownloading already available artifacts).
 11. Batches remaining NEW and UPDATE downloads per repository using `dnf download`, with fallback to smaller batches and individual retries; tracks failed downloads.
 12. Prunes superseded versions after verifying a replacement: normal repositories require an exact installed NEVRA; manual repositories retain the highest RPM epoch/version/release per name and architecture, regardless of installed state. Module artifacts and configured exact exceptions remain protected. Then generates repository metadata (`createrepo_c --update`) at the repository base directory (not inside `getPackage`), including manual repositories when changed.

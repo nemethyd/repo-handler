@@ -22,6 +22,7 @@ mock_dnf() {
         return "${MOCK_DNF_QUERY_FAILURE:-0}"
     fi
     [[ "$1" == download ]] || return 1
+    printf '%s\n' "$@" > "$TEMP_DIR/download-args"
     [[ -f "$OLD_RPM" ]] || { echo "Old RPM missing before download" >&2; return 1; }
     [[ "${MOCK_DOWNLOAD_FAILURE:-0}" == 0 ]] || return 1
     printf '%s\n' "$INSTALLED" > "$NEW_RPM"
@@ -141,6 +142,40 @@ test_upgrade() (
     [[ "$(get_package_status demo 2.0 1 x86_64 "$PACKAGES")" == EXISTS ]]
 )
 
+test_status_respects_epoch() (
+    setup_case status-epoch
+    OLD_RPM="$PACKAGES/aardvark-dns-1.17.1-1.el9_8.x86_64.rpm"
+    printf '%s\n' 'aardvark-dns|2|1.17.1|1.el9_8|x86_64' > "$OLD_RPM"
+    INSTALLED='aardvark-dns|3|1.17.1|1.el9|x86_64'
+    classify_packages
+    [[ $update_count -eq 1 && $exists_count -eq 0 ]]
+    [[ ${queued_updates[0]} == 'testrepo|aardvark-dns|3|1.17.1|1.el9|x86_64' ]]
+    printf '%s\n' 'aardvark-dns|3|1.17.1|1.el9_8|x86_64' > "$OLD_RPM"
+    [[ "$(get_package_status aardvark-dns 1.17.1 1.el9 x86_64 "$PACKAGES" 3)" == EXISTS ]]
+    printf '%s\n' 'aardvark-dns|4|1.17.1|1.el9_8|x86_64' > "$OLD_RPM"
+    [[ "$(get_package_status aardvark-dns 1.17.1 1.el9 x86_64 "$PACKAGES" 3)" == EXISTS ]]
+)
+
+test_status_rejects_epoch_filename_collision() (
+    setup_case status-epoch-collision
+    printf '%s\n' 'demo|0|2.0|1|x86_64' > "$NEW_RPM"
+    INSTALLED='demo|1|2.0|1|x86_64'
+    queued_new=() queued_updates=()
+    processed=0 new_count=0 update_count=0 exists_count=0 changed_count=0
+    if classify_and_queue_packages "$INSTALLED|testrepo" queued_new queued_updates \
+            processed new_count update_count exists_count changed_count 1 > "$TEMP_DIR/collision.out"; then
+        echo 'FAIL: older-epoch same-filename RPM was accepted' >&2
+        exit 1
+    fi
+)
+
+test_noncanonical_epoch() (
+    setup_case noncanonical-epoch
+    printf '%s\n' 'vendor|2|1.0|1|x86_64' > "$PACKAGES/vendor-custom.rpm"
+    [[ "$(get_package_status vendor 1.0 1 x86_64 "$PACKAGES" 3)" == UPDATE ]]
+    [[ "$(get_package_status vendor 1.0 1 x86_64 "$PACKAGES" 2)" == EXISTS ]]
+)
+
 test_failed_download() (
     setup_case failed-download
     cleanup_packages
@@ -176,6 +211,26 @@ test_local_source() (
     assert_present "$NEW_RPM"
     cleanup_packages obsolete
     assert_absent "$OLD_RPM"
+)
+
+test_local_source_wrong_epoch() (
+    setup_case local-source-wrong-epoch
+    mkdir -p "$LOCAL_REPO_PATH/source"
+    printf '%s\n' 'demo|1|2.0|1|x86_64' > "$LOCAL_REPO_PATH/source/$(basename "$NEW_RPM")"
+    LOCAL_RPM_SOURCES=("$LOCAL_REPO_PATH/source")
+    classify_packages
+    [[ $update_count -eq 1 && ${#queued_updates[@]} -eq 1 ]]
+    assert_absent "$NEW_RPM"
+)
+
+test_epoch_qualified_download() (
+    setup_case epoch-qualified-download
+    INSTALLED='demo|3|2.0|1|x86_64'
+    if ! batch_download_packages <<< 'testrepo|demo|3|2.0|1|x86_64'; then
+        echo 'FAIL: epoch-qualified download failed' >&2
+        exit 1
+    fi
+    grep -Fxq 'demo-3:2.0-1.x86_64' "$TEMP_DIR/download-args"
 )
 
 test_cleanup_toggles() (
@@ -410,9 +465,14 @@ test_os_major_cleanup() (
 )
 
 test_upgrade
+test_status_respects_epoch
+test_status_rejects_epoch_filename_collision
+test_noncanonical_epoch
 test_failed_download
 test_no_replacement
 test_local_source
+test_local_source_wrong_epoch
+test_epoch_qualified_download
 test_cleanup_toggles
 test_replacement_in_another_repo
 test_corrupt_replacement
@@ -428,4 +488,4 @@ test_manual_unreadable_metadata
 test_explicit_retention
 test_query_failure
 test_os_major_cleanup
-echo 'PASS: upgrade cleanup regression tests (19 scenarios)'
+echo 'PASS: upgrade cleanup regression tests (24 scenarios)'
